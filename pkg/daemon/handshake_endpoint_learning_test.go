@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"crypto/ed25519"
+	"encoding/binary"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/TeoSlayer/pilotprotocol/internal/crypto"
 	"github.com/TeoSlayer/pilotprotocol/pkg/daemon/transport"
+	"github.com/TeoSlayer/pilotprotocol/pkg/protocol"
 )
 
 // The tests below pin v1.9.0-jf.12's strict endpoint-learning
@@ -407,6 +409,11 @@ func TestAuthKeyExchange_DuplicateRecoveryRequestRepliesWithoutCryptoReset(t *te
 	if firstPC == nil {
 		t.Fatalf("crypto not installed after initial auth KEX")
 	}
+	firstPC.replayMu.Lock()
+	if !firstPC.checkAndRecordNonce(503765661) {
+		t.Fatalf("failed to seed replay window")
+	}
+	firstPC.replayMu.Unlock()
 
 	tm.handleAuthKeyExchange(frame[4:], observedEP, false)
 	secondReply := expectCapturedFrame(t, observed, "duplicate request reply")
@@ -420,9 +427,68 @@ func TestAuthKeyExchange_DuplicateRecoveryRequestRepliesWithoutCryptoReset(t *te
 	if secondPC != firstPC {
 		t.Fatalf("same-key duplicate recovery request replaced crypto state")
 	}
+	secondPC.replayMu.Lock()
+	if secondPC.maxRecvNonce != 503765661 {
+		t.Fatalf("same-key duplicate recovery request reset replay window: maxRecvNonce=%d", secondPC.maxRecvNonce)
+	}
+	secondPC.replayMu.Unlock()
 
 	tm.handleAuthKeyExchange(frame[4:], observedEP, false)
 	expectNoCapturedFrame(t, observed, "cooldown duplicate request")
+	secondPC.replayMu.Lock()
+	if secondPC.maxRecvNonce != 503765661 {
+		t.Fatalf("cooldown duplicate reset replay window: maxRecvNonce=%d", secondPC.maxRecvNonce)
+	}
+	secondPC.replayMu.Unlock()
+}
+
+func TestEncryptedNonceReplayTriggersRecoveryPILAWithoutClearingReplay(t *testing.T) {
+	const (
+		localNode = uint32(45491)
+		peerNode  = uint32(45981)
+	)
+	tm, _ := newAuthKEXTestTunnel(t, localNode)
+	defer tm.Close()
+	if err := tm.udp.Listen("127.0.0.1:0", tm.inbound); err != nil {
+		t.Fatalf("udp.Listen: %v", err)
+	}
+	peer, _ := newAuthKEXTestTunnel(t, peerNode)
+	defer peer.Close()
+	observed := newCaptureListener(t)
+	defer observed.Close()
+	observedEP := transport.NewUDPEndpoint(observed.addr)
+
+	pc, err := tm.deriveSecret(peer.pubKey)
+	if err != nil {
+		t.Fatalf("deriveSecret: %v", err)
+	}
+	pc.replayMu.Lock()
+	if !pc.checkAndRecordNonce(503765661) {
+		t.Fatalf("failed to seed replay window")
+	}
+	pc.replayMu.Unlock()
+	tm.mu.Lock()
+	tm.crypto[peerNode] = pc
+	tm.mu.Unlock()
+
+	data := make([]byte, 4+12+16)
+	binary.BigEndian.PutUint32(data[0:4], peerNode)
+	binary.BigEndian.PutUint64(data[8:16], 9200)
+	tm.handleEncrypted(data, observedEP, false)
+
+	recovery := expectCapturedFrame(t, observed, "nonce replay recovery PILA")
+	if string(recovery[0:4]) != string(protocol.TunnelMagicAuthEx[:]) {
+		t.Fatalf("recovery frame magic = %q, want PILA", string(recovery[0:4]))
+	}
+	_, flags := parseAuthKEXTrailer(recovery[136:])
+	if flags != authKEXFlagRequest {
+		t.Fatalf("recovery flags = %#x, want request", flags)
+	}
+	pc.replayMu.Lock()
+	if pc.maxRecvNonce != 503765661 {
+		t.Fatalf("nonce replay recovery reset replay window: maxRecvNonce=%d", pc.maxRecvNonce)
+	}
+	pc.replayMu.Unlock()
 }
 
 // Ensure crypto.Identity satisfies the interface ed25519 expects

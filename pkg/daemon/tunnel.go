@@ -2255,6 +2255,7 @@ func (tm *TunnelManager) handleEncrypted(data []byte, from transport.Endpoint, f
 		tm.webhook.Emit("security.nonce_replay", map[string]interface{}{
 			"peer_node_id": peerNodeID, "counter": recvCounter,
 		})
+		tm.maybeSendRecoveryPILA(peerNodeID, from, fromRelay)
 		return
 	}
 	pc.replayMu.Unlock()
