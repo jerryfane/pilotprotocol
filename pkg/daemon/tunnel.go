@@ -44,6 +44,26 @@ type peerCrypto struct {
 	peerX25519Key [32]byte                      // peer's X25519 public key (for detecting rekeying)
 }
 
+// wouldAcceptNonce returns true if the nonce would be accepted by the replay
+// window without mutating replay state. Must be called with replayMu held.
+func (pc *peerCrypto) wouldAcceptNonce(counter uint64) bool {
+	if pc.maxRecvNonce == 0 {
+		return true
+	}
+
+	if counter > pc.maxRecvNonce {
+		return true
+	}
+
+	diff := pc.maxRecvNonce - counter
+	if diff >= replayWindowSize {
+		return false
+	}
+
+	bit := counter % replayWindowSize
+	return pc.replayBitmap[bit/64]&(1<<(bit%64)) == 0
+}
+
 // checkAndRecordNonce returns true if the nonce is valid (not replayed, not too old).
 // Must be called with replayMu held.
 //
@@ -2246,16 +2266,15 @@ func (tm *TunnelManager) handleEncrypted(data []byte, from transport.Endpoint, f
 		return
 	}
 
-	// Replay detection using sliding window bitmap (H8 fix)
+	// Replay detection using sliding window bitmap (H8 fix). Do a read-only
+	// precheck before AEAD, but only record the nonce after authentication
+	// succeeds. Otherwise, a decrypt-failed high counter can poison maxRecvNonce.
 	recvCounter := binary.BigEndian.Uint64(nonce[len(nonce)-8:])
 	pc.replayMu.Lock()
-	if !pc.checkAndRecordNonce(recvCounter) {
+	if !pc.wouldAcceptNonce(recvCounter) {
+		maxRecvNonce := pc.maxRecvNonce
 		pc.replayMu.Unlock()
-		slog.Warn("tunnel nonce replay detected", "peer_node_id", peerNodeID, "counter", recvCounter, "max", pc.maxRecvNonce)
-		tm.webhook.Emit("security.nonce_replay", map[string]interface{}{
-			"peer_node_id": peerNodeID, "counter": recvCounter,
-		})
-		tm.maybeSendRecoveryPILA(peerNodeID, from, fromRelay)
+		tm.handleNonceReplay(peerNodeID, recvCounter, maxRecvNonce, from, fromRelay)
 		return
 	}
 	pc.replayMu.Unlock()
@@ -2267,13 +2286,17 @@ func (tm *TunnelManager) handleEncrypted(data []byte, from transport.Endpoint, f
 	if err != nil {
 		atomic.AddUint64(&tm.EncryptFail, 1)
 		slog.Error("tunnel decrypt error", "peer_node_id", peerNodeID, "error", err)
-		// Undo the nonce record on decrypt failure — it was not a valid packet
-		pc.replayMu.Lock()
-		bit := recvCounter % replayWindowSize
-		pc.replayBitmap[bit/64] &^= 1 << (bit % 64)
-		pc.replayMu.Unlock()
 		return
 	}
+
+	pc.replayMu.Lock()
+	if !pc.checkAndRecordNonce(recvCounter) {
+		maxRecvNonce := pc.maxRecvNonce
+		pc.replayMu.Unlock()
+		tm.handleNonceReplay(peerNodeID, recvCounter, maxRecvNonce, from, fromRelay)
+		return
+	}
+	pc.replayMu.Unlock()
 
 	pkt, err := protocol.Unmarshal(plaintext)
 	if err != nil {
@@ -2291,6 +2314,14 @@ func (tm *TunnelManager) handleEncrypted(data []byte, from transport.Endpoint, f
 	case tm.recvCh <- &IncomingPacket{Packet: pkt, From: fromUDP}:
 	case <-tm.done:
 	}
+}
+
+func (tm *TunnelManager) handleNonceReplay(peerNodeID uint32, counter, max uint64, from transport.Endpoint, fromRelay bool) {
+	slog.Warn("tunnel nonce replay detected", "peer_node_id", peerNodeID, "counter", counter, "max", max)
+	tm.webhook.Emit("security.nonce_replay", map[string]interface{}{
+		"peer_node_id": peerNodeID, "counter": counter,
+	})
+	tm.maybeSendRecoveryPILA(peerNodeID, from, fromRelay)
 }
 
 // deriveSecret computes a shared AES-256-GCM cipher from the peer's public key.
